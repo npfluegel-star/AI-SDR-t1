@@ -14,6 +14,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from dispatch.models import Enrollment, Lead, Message
+from dispatch.personalize import classify_reply_sentiment
 from dispatch.queue import cancel_pending_sends
 from dispatch.transitions import record_event, transition_enrollment
 
@@ -117,6 +118,7 @@ def ingest_inbound(session: Session, inbound: InboundEmail, source: str) -> Mess
         enrollment = enrollment or session.get(Enrollment, any_message.enrollment_id)
 
     received_at = session.execute(text("SELECT now()")).scalar_one()
+    sentiment = classify_reply_sentiment(inbound.body or inbound.subject or "")
     message = Message(
         enrollment_id=enrollment.id if enrollment is not None else None,
         lead_id=lead.id,
@@ -127,6 +129,7 @@ def ingest_inbound(session: Session, inbound: InboundEmail, source: str) -> Mess
         smtp_message_id=inbound.message_id,
         sent_at=received_at,
         status="sent",
+        sentiment=sentiment,
     )
     session.add(message)
     session.flush()

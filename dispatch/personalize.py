@@ -41,9 +41,52 @@ def _lead_context(lead: Lead) -> str:
     )
 
 
-def generate_copy(lead: Lead, step: SequenceStep) -> EmailCopy:
+class ReplySentiment(BaseModel):
+    sentiment: str  # positive | negative | neutral
+
+
+def classify_reply_sentiment(reply_text: str) -> str:
+    """Classify a reply as positive/negative/neutral for the feedback loop.
+
+    Best-effort: any API failure falls back to 'neutral' — a reply must never
+    fail to ingest because classification was unavailable.
+    """
+    settings = get_settings()
+    if not settings.anthropic_api_key:
+        return "neutral"
+    try:
+        client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+        response = client.messages.parse(
+            model=settings.anthropic_model,
+            max_tokens=64,
+            system=(
+                "Classify the sentiment of a reply to a cold sales email. "
+                "'positive' means interest in continuing the conversation (a meeting, "
+                "more info, a referral to the right person). 'negative' means a "
+                "rejection or unsubscribe request. Anything else is 'neutral' "
+                "(out-of-office, automated responses, ambiguous)."
+            ),
+            messages=[{"role": "user", "content": reply_text[:4000]}],
+            output_format=ReplySentiment,
+        )
+        sentiment = response.parsed_output.sentiment.lower()
+        return sentiment if sentiment in ("positive", "negative", "neutral") else "neutral"
+    except Exception:
+        return "neutral"
+
+
+def generate_copy(
+    lead: Lead,
+    step: SequenceStep,
+    subject_template: str | None = None,
+    body_template: str | None = None,
+) -> EmailCopy:
     """Generate personalized subject/body. API errors propagate to the task
-    layer, which retries with backoff."""
+    layer, which retries with backoff.
+
+    Templates default to the step's own, but a selected variant's templates
+    can be passed in instead (checkpoint 6).
+    """
     settings = get_settings()
     client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
     response = client.messages.parse(
@@ -55,8 +98,8 @@ def generate_copy(lead: Lead, step: SequenceStep) -> EmailCopy:
                 "role": "user",
                 "content": (
                     f"Recipient context (JSON):\n{_lead_context(lead)}\n\n"
-                    f"Subject instructions:\n{step.subject_template}\n\n"
-                    f"Body instructions:\n{step.body_template}\n\n"
+                    f"Subject instructions:\n{subject_template or step.subject_template}\n\n"
+                    f"Body instructions:\n{body_template or step.body_template}\n\n"
                     "Write the email."
                 ),
             }

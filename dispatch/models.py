@@ -117,6 +117,20 @@ class SequenceStep(Base):
     __table_args__ = (UniqueConstraint("sequence_id", "step_index"),)
 
 
+class StepVariant(Base):
+    __tablename__ = "step_variants"
+
+    step_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("sequence_steps.id"), nullable=False
+    )
+    variant_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    subject_template: Mapped[str] = mapped_column(Text, nullable=False)
+    body_template: Mapped[str] = mapped_column(Text, nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+
+    __table_args__ = (UniqueConstraint("step_id", "variant_index"),)
+
+
 class Enrollment(Base):
     __tablename__ = "enrollments"
 
@@ -153,6 +167,8 @@ class Message(Base):
     smtp_message_id: Mapped[str | None] = mapped_column(Text)
     sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default="queued")
+    variant_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("step_variants.id"))
+    sentiment: Mapped[str | None] = mapped_column(Text)  # inbound: positive|negative|neutral
 
     __table_args__ = (
         Index("ix_messages_smtp_message_id", "smtp_message_id"),

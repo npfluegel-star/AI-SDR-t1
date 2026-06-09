@@ -6,7 +6,17 @@ from sqlalchemy import func, select, text
 
 from dispatch.config import get_settings
 from dispatch.db import session_scope
-from dispatch.models import Enrollment, Event, Lead, Mailbox, Message, Sequence, SequenceStep, Task
+from dispatch.models import (
+    Enrollment,
+    Event,
+    Lead,
+    Mailbox,
+    Message,
+    Sequence,
+    SequenceStep,
+    StepVariant,
+    Task,
+)
 from dispatch.mailboxes import pause_mailbox, pick_mailbox, resume_mailbox
 from dispatch.queue import enqueue
 from dispatch.scheduler import schedule_step
@@ -210,6 +220,98 @@ def sequence_add_step(
         session.add(step)
         session.flush()
         typer.echo(f"step {step.id}  index={next_index} delay={delay_hours}h personalize={personalize}")
+
+
+@sequence_app.command("add-variant")
+def sequence_add_variant(
+    sequence: str = typer.Option(..., help="Sequence name"),
+    step_index: int = typer.Option(...),
+    subject: str = typer.Option(...),
+    body: str = typer.Option(...),
+) -> None:
+    """Add an A/B variant to a step; selection is epsilon-greedy on positive replies."""
+    with session_scope() as session:
+        seq = session.execute(select(Sequence).where(Sequence.name == sequence)).scalar_one()
+        step = session.execute(
+            select(SequenceStep).where(
+                SequenceStep.sequence_id == seq.id, SequenceStep.step_index == step_index
+            )
+        ).scalar_one()
+        next_variant = session.execute(
+            select(func.coalesce(func.max(StepVariant.variant_index) + 1, 0)).where(
+                StepVariant.step_id == step.id
+            )
+        ).scalar_one()
+        variant = StepVariant(
+            step_id=step.id,
+            variant_index=next_variant,
+            subject_template=subject,
+            body_template=body,
+        )
+        session.add(variant)
+        session.flush()
+        typer.echo(f"variant {variant.id}  step={step_index} variant_index={next_variant}")
+
+
+@app.command()
+def stats() -> None:
+    """Reply-rate stats per sequence/step/variant, and by lead company domain."""
+    from dispatch.variants import variant_stats
+
+    with session_scope() as session:
+        rows: list[list[str]] = []
+        sequences = session.execute(select(Sequence).order_by(Sequence.name)).scalars().all()
+        for seq in sequences:
+            steps = session.execute(
+                select(SequenceStep)
+                .where(SequenceStep.sequence_id == seq.id)
+                .order_by(SequenceStep.step_index)
+            ).scalars().all()
+            for step in steps:
+                variants = session.execute(
+                    select(StepVariant).where(StepVariant.step_id == step.id)
+                ).scalars().all()
+                if variants:
+                    for vs in variant_stats(session, variants):
+                        rows.append([
+                            seq.name, str(step.step_index), f"v{vs.variant.variant_index}",
+                            str(vs.sends), str(vs.positive_replies), f"{vs.positive_rate:.0%}",
+                        ])
+                else:
+                    sends = session.execute(
+                        select(func.count())
+                        .select_from(Message)
+                        .join(Enrollment, Message.enrollment_id == Enrollment.id)
+                        .where(
+                            Enrollment.sequence_id == seq.id,
+                            Message.direction == "outbound",
+                            Message.status == "sent",
+                        )
+                    ).scalar_one()
+                    rows.append([seq.name, str(step.step_index), "-", str(sends), "", ""])
+        _print_table(
+            "variant performance",
+            ["sequence", "step", "variant", "sends", "positive", "rate"],
+            rows,
+        )
+
+        segment_rows = session.execute(
+            text(
+                """
+                SELECT split_part(l.email::text, '@', 2) AS domain,
+                       count(*) FILTER (WHERE m.direction = 'outbound' AND m.status = 'sent') AS sends,
+                       count(*) FILTER (WHERE m.direction = 'inbound') AS replies,
+                       count(*) FILTER (WHERE m.direction = 'inbound' AND m.sentiment = 'positive') AS positive
+                FROM messages m JOIN leads l ON l.id = m.lead_id
+                GROUP BY 1 ORDER BY 2 DESC
+                """
+            )
+        ).all()
+        _print_table(
+            "by segment (lead domain)",
+            ["domain", "sends", "replies", "positive"],
+            [[r[0], str(r[1]), str(r[2]), str(r[3])] for r in segment_rows],
+        )
 
 
 @app.command()

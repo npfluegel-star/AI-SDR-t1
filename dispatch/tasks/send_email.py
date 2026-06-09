@@ -18,6 +18,7 @@ from dispatch.mailboxes import reserve_send
 from dispatch.models import Enrollment, Lead, Mailbox, Message, SequenceStep
 from dispatch.personalize import generate_copy
 from dispatch.queue import Reschedule
+from dispatch.variants import select_variant
 from dispatch.replies import halt_enrollment
 from dispatch.scheduler import schedule_step
 from dispatch.senders import ses
@@ -97,12 +98,18 @@ def handle_send_email(session: Session, payload: dict[str, Any]) -> None:
 
     settings = get_settings()
     unsub_url = unsubscribe_url(lead.id)
+
+    # Epsilon-greedy variant choice; steps without variants use their own templates.
+    variant = select_variant(session, step)
+    subject_template = variant.subject_template if variant else step.subject_template
+    body_template = variant.body_template if variant else step.body_template
+
     if step.personalize:
-        copy = generate_copy(lead, step)
+        copy = generate_copy(lead, step, subject_template, body_template)
         subject, body = copy.subject, copy.body
     else:
-        subject = render_template(step.subject_template, lead)
-        body = render_template(step.body_template, lead)
+        subject = render_template(subject_template, lead)
+        body = render_template(body_template, lead)
     body = f"{body}\n\n--\nDon't want these emails? Unsubscribe: {unsub_url}\n"
     smtp_message_id = f"<{uuid.uuid4()}@{mailbox.sending_domain}>"
 
@@ -116,6 +123,7 @@ def handle_send_email(session: Session, payload: dict[str, Any]) -> None:
         body=body,
         smtp_message_id=smtp_message_id,
         status="queued",
+        variant_id=variant.id if variant else None,
     )
     session.add(message)
     session.flush()

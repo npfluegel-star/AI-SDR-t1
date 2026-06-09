@@ -1,9 +1,9 @@
 # Dispatch
 
 A self-built AI SDR: enrolls leads into multi-step email sequences, sends through
-Amazon SES, detects replies and halts sequences, personalizes with the Anthropic
-API, and learns from reply-rate feedback. Single-tenant, personal-use, built for
-learning depth over polish.
+Amazon SES across a rotating mailbox pool, detects replies and halts sequences,
+personalizes messages with the Anthropic API, and learns from reply-rate
+feedback. Single-tenant, personal-use, built for learning depth over polish.
 
 The hard part is the durable orchestration layer: a Postgres-backed state machine
 that never double-sends, always halts on reply, and survives restarts mid-sequence.
@@ -20,7 +20,7 @@ uv venv && source .venv/bin/activate
 uv pip install -e '.[dev]'
 
 # 3. Config
-cp .env.example .env   # fill in AWS keys + FROM_ADDRESS
+cp .env.example .env   # fill in AWS keys, FROM_ADDRESS, SECRET_KEY, ANTHROPIC_API_KEY
 
 # 4. Schema
 alembic upgrade head
@@ -56,7 +56,18 @@ These must be done by hand in the AWS console / at your registrar:
 4. **IAM user** with a policy allowing `ses:SendRawEmail` only; put the access
    key pair in `.env`.
 
-## The three commands (checkpoint 1)
+Optional, for the full pipeline:
+
+- **Replies via IMAP**: set `IMAP_HOST/USER/PASSWORD` in `.env` for the mailbox
+  that receives replies; the worker polls it every minute.
+- **Replies + bounces via SNS**: create two SNS topics; point SES inbound
+  (MX → SES receipt rule → SNS) at `POST /webhooks/ses-inbound` and the SES
+  identity's bounce/complaint notifications at `POST /webhooks/ses-notifications`.
+  Both endpoints confirm their SNS subscription automatically; the API must be
+  publicly reachable (`uvicorn dispatch.api.main:app`).
+- **Personalization / sentiment**: set `ANTHROPIC_API_KEY`.
+
+## Quick start (checkpoint 1 flow)
 
 ```bash
 dispatch enroll-test-lead --email you@personal-address.com --send-in 120
@@ -67,48 +78,91 @@ dispatch status            # leads / enrollments / tasks / messages / events
 A real email lands in your inbox ~2 minutes after enrolling, with every state
 transition recorded in Postgres.
 
+## Real sequences
+
+```bash
+dispatch mailbox add --address nick@your-throwaway-domain.com --daily-cap 20
+dispatch sequence create --name outreach-v1
+dispatch sequence add-step --sequence outreach-v1 --delay-hours 0 \
+  --subject "Quick question, {first_name}" --body "Hi {first_name}, ..."
+dispatch sequence add-step --sequence outreach-v1 --delay-hours 72 \
+  --subject "Re: quick question" --body "Bumping this, {first_name} ..."
+
+# LLM-personalized step: subject/body are instructions, not literal copy
+dispatch sequence add-step --sequence outreach-v1 --delay-hours 96 --personalize \
+  --subject "Write a subject referencing their company" \
+  --body "Write a 3-sentence breakup email referencing their role"
+
+# A/B variants, selected epsilon-greedy on positive-reply rate
+dispatch sequence add-variant --sequence outreach-v1 --step-index 0 \
+  --subject "Idea for {company}" --body "Hi {first_name}, different angle ..."
+
+dispatch enroll --email lead@company.com --sequence outreach-v1
+dispatch run-worker
+dispatch stats             # sends / replies / positive rate per variant + segment
+```
+
+Sends go out 9am–5pm weekdays in the lead's timezone. Replies (IMAP or SNS)
+instantly halt the lead's sequences and cancel queued sends. Every email
+carries an hmac-signed unsubscribe link and `List-Unsubscribe` header;
+unsubscribes and hard bounces land on a suppression list that is re-checked at
+send time. Mailboxes rotate per enrollment, enforce their daily caps at send
+time, and auto-pause on complaints or elevated bounce rates.
+
 ## How it works (2 minutes)
 
-**Everything is rows in Postgres.** `dispatch enroll-test-lead` creates a lead,
-a mailbox, a one-step sequence, an enrollment in state `waiting`, and a row in
-`tasks` with `run_at = now() + 120s` and idempotency key
-`send:{enrollment_id}:step:0`.
+**Everything is rows in Postgres.** Enrolling creates a lead, an enrollment in
+state `waiting`, and a row in `tasks` with an idempotency key
+`send:{enrollment_id}:step:{n}` — duplicate enqueues are no-ops, so a
+crashed-and-retried scheduler can never double-send.
 
-**The worker is a poll loop.** Every 5 seconds it claims the oldest due task with
-a single `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED)` statement —
-two workers can never claim the same task, no broker required. The handler runs
-in its own transaction: enrollment `waiting → sending`, SES `send_raw_email`
-(we set the RFC 5322 `Message-ID` ourselves — reply threading later depends on
-it), a `messages` row with both message-ids, then `sending → completed`. Every
-transition goes through one validated function that also writes an append-only
-`events` row.
+**The worker is a poll loop.** Every 5 seconds it claims the oldest due task
+with a single `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED)`
+statement — two workers can never claim the same task, no broker required. The
+send handler runs in one transaction: enrollment `waiting → sending`, copy is
+rendered (or generated by Claude) and stored on a `messages` row, SES
+`send_raw_email` goes out with our own RFC 5322 `Message-ID`, then
+`sending → completed` — or back to `waiting` with the next step scheduled per
+`delay_hours`, clamped into the lead-local send window. Every transition goes
+through one validated function that writes an append-only `events` row.
 
-**Failure is the designed-for case.** A handler error rolls back the transaction,
-moves the task back to `pending` with exponential backoff (`2^attempts` minutes),
-and stores the real SES error in `last_error`; after `max_attempts` it goes
-`dead` and the enrollment is marked `failed`. If the worker dies mid-task, the
-stale-lock reaper resets any task locked for >10 minutes back to `pending` — a
-restart picks up exactly where things left off. Duplicate enqueues are no-ops on
-the idempotency key, so a crashed-and-retried scheduler can never double-send.
+**Failure is the designed-for case.** A handler error rolls back the
+transaction, returns the task to `pending` with exponential backoff
+(`2^attempts` minutes) and the real error in `last_error`; after `max_attempts`
+it goes `dead` and the enrollment is `failed`. A mailbox at its daily cap
+reschedules the task to the cap reset with the attempt refunded. If the worker
+dies mid-task, the stale-lock reaper resets tasks locked >10 minutes back to
+`pending` — a restart picks up exactly where things left off.
+
+**Replies halt everything.** Inbound mail (IMAP poll or SES→SNS webhook) is
+thread-matched via `In-Reply-To`/`References` against the stored
+`smtp_message_id`, classified for sentiment, and the enrollment moves to
+`replied` while queued sends are cancelled. The send handler re-checks
+enrollment state and the suppression list at execution time, so even a raced
+cancellation cannot produce a send. Positive-reply rates feed epsilon-greedy
+variant selection (`dispatch stats` shows the numbers).
 
 ## Tests
 
 ```bash
+PGPASSWORD=dispatch createdb -h localhost -U dispatch dispatch_test   # once
 pytest
 ```
 
-Runs against a real local Postgres. Create the test database once:
+Runs against a real local Postgres. All external I/O — SES/boto3, the
+Anthropic API, IMAP, SNS — is mocked; the suite never sends real email.
 
-```bash
-PGPASSWORD=dispatch createdb -h localhost -U dispatch dispatch_test
-```
+## CLI reference
 
-SES/boto3 is mocked; the suite never sends real email.
+| Command | What it does |
+| --- | --- |
+| `dispatch enroll-test-lead --email X --send-in N` | Checkpoint-1 smoke test: one hardcoded email N seconds out |
+| `dispatch enroll --email X --sequence S` | Enroll a lead; step 0 scheduled into the send window |
+| `dispatch run-worker` | The single worker process (Ctrl-C to stop) |
+| `dispatch status` | Leads, enrollments, tasks, messages, recent events |
+| `dispatch stats` | Sends / positive-reply rate per step variant and lead-domain segment |
+| `dispatch sequence create / add-step / add-variant` | Define sequences (`--personalize` makes a step LLM-generated) |
+| `dispatch mailbox add / list / pause / resume` | Manage the sending pool |
 
-## Roadmap
-
-- **CP2** — multi-step sequences, timezone-aware send windows
-- **CP3** — reply detection + halt, unsubscribe/suppression (CAN-SPAM)
-- **CP4** — Anthropic API personalization
-- **CP5** — mailbox pool, daily caps, health scoring, bounce auto-pause
-- **CP6** — variant tracking + epsilon-greedy selection
+API: `GET /health`, lead/sequence/enrollment creation, `GET /unsubscribe`,
+`POST /webhooks/ses-inbound`, `POST /webhooks/ses-notifications`.
