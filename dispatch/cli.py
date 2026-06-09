@@ -605,3 +605,109 @@ def accounts_list() -> None:
                 for a in accounts
             ],
         )
+
+
+@icp_app.command("set-auto")
+def icp_set_auto(
+    name: str = typer.Option(...),
+    on: bool = typer.Option(False, "--on/--off"),
+) -> None:
+    """Flip autonomous enrollment for one ICP (checkpoint 2C). Stays behind the
+    per-ICP daily cap and the AUTOPILOT_ENABLED kill switch."""
+    from dispatch.models import Icp
+
+    with session_scope() as session:
+        icp = session.execute(select(Icp).where(Icp.name == name)).scalar_one()
+        icp.auto_enroll = on
+        record_event(session, "icp", icp.id, "icp.auto_enroll_changed", {"auto_enroll": on})
+        typer.echo(f"{name}: auto_enroll={on} (daily cap {icp.daily_enroll_cap})")
+
+
+@icp_app.command("discover")
+def icp_discover(name: str = typer.Option(...)) -> None:
+    """Queue account discovery for an ICP (provider-backed, cached)."""
+    from dispatch.models import Icp
+
+    with session_scope() as session:
+        icp = session.execute(select(Icp).where(Icp.name == name)).scalar_one()
+        now = session.execute(text("SELECT now()")).scalar_one()
+        task = enqueue(
+            session, "discover_accounts", {"icp_id": str(icp.id)}, now,
+            idempotency_key=f"discover:{icp.id}:{now:%Y%m%d%H%M}",
+        )
+        typer.echo(f"discovery queued (task {task.id})")
+
+
+@app.command()
+def autopilot(state: str = typer.Argument(..., help="'on' or 'off'")) -> None:
+    """KILL SWITCH. 'off' disables auto_enroll on every ICP immediately;
+    'on' re-enables nothing by itself (flip ICPs back individually)."""
+    from dispatch.models import Icp
+
+    if state not in ("on", "off"):
+        typer.echo("state must be 'on' or 'off'")
+        raise typer.Exit(1)
+    with session_scope() as session:
+        icps = session.execute(select(Icp)).scalars().all()
+        if state == "off":
+            for icp in icps:
+                if icp.auto_enroll:
+                    icp.auto_enroll = False
+                    record_event(session, "icp", icp.id, "icp.auto_enroll_changed",
+                                 {"auto_enroll": False, "via": "kill switch"})
+            typer.echo(f"KILL SWITCH: auto_enroll forced off for {len(icps)} ICP(s).")
+            typer.echo("(Belt and suspenders: also set AUTOPILOT_ENABLED=false in .env)")
+        else:
+            typer.echo("Autopilot is opt-in per ICP: use `dispatch icp set-auto --name X --on`.")
+            typer.echo("Ensure AUTOPILOT_ENABLED is not set to false in the environment.")
+
+
+source_app = typer.Typer(help="Signal source pollers")
+app.add_typer(source_app, name="source")
+
+
+@source_app.command("add")
+def source_add(
+    name: str = typer.Option(...),
+    source_type: str = typer.Option(..., "--type", help="e.g. funding_rss"),
+    feed_url: str = typer.Option("", help="For RSS-style sources"),
+    poll_interval_minutes: int = typer.Option(60),
+) -> None:
+    """Register a poller; the worker seeds its chain on next start."""
+    from dispatch.models import SignalSourceConfig
+    from dispatch.signals import SOURCE_REGISTRY
+
+    import dispatch.signal_sources  # noqa: F401 — ensure registry is populated
+
+    if source_type not in SOURCE_REGISTRY:
+        typer.echo(f"unknown source type '{source_type}'; available: {sorted(SOURCE_REGISTRY)}")
+        raise typer.Exit(1)
+    with session_scope() as session:
+        source = SignalSourceConfig(
+            name=name,
+            source_type=source_type,
+            config={"feed_url": feed_url} if feed_url else {},
+            poll_interval_minutes=poll_interval_minutes,
+        )
+        session.add(source)
+        session.flush()
+        typer.echo(f"source {source.id}  {name} ({source_type}, every {poll_interval_minutes}m)")
+
+
+@source_app.command("list")
+def source_list() -> None:
+    from dispatch.models import SignalSourceConfig
+
+    with session_scope() as session:
+        sources = session.execute(
+            select(SignalSourceConfig).order_by(SignalSourceConfig.created_at)
+        ).scalars().all()
+        _print_table(
+            "signal sources",
+            ["id", "name", "type", "enabled", "interval", "cursor"],
+            [
+                [str(s.id), s.name, s.source_type, str(s.enabled),
+                 f"{s.poll_interval_minutes}m", _short(s.cursor, 40)]
+                for s in sources
+            ],
+        )

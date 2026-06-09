@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from dispatch.models import Enrollment, Lead, Message
 from dispatch.personalize import classify_reply_sentiment
-from dispatch.queue import cancel_pending_sends
+from dispatch.queue import cancel_pending_sends, enqueue
 from dispatch.transitions import record_event, transition_enrollment
 
 logger = logging.getLogger(__name__)
@@ -149,4 +149,14 @@ def ingest_inbound(session: Session, inbound: InboundEmail, source: str) -> Mess
     logger.info(
         "reply from %s (%s): halted %d enrollment(s)", lead.email, source, len(halted)
     )
+
+    if sentiment == "positive":
+        # The last mile (checkpoint 2F): a positive reply kicks meeting booking.
+        enqueue(
+            session,
+            "propose_meeting",
+            {"message_id": str(message.id)},
+            received_at,
+            idempotency_key=f"book:{message.id}",
+        )
     return message

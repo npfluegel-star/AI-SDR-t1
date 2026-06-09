@@ -14,7 +14,7 @@ from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from dispatch.models import Account, Icp, Signal
+from dispatch.models import Account, Icp, Lead, Signal
 from dispatch.queue import enqueue
 from dispatch.transitions import record_event
 
@@ -43,6 +43,15 @@ class SignalSource(Protocol):
     source_type: str
 
     def fetch(self, config: dict[str, Any], cursor: dict[str, Any]) -> tuple[list[SignalEvent], dict[str, Any]]: ...
+
+
+# source_type -> implementation. Sources self-register on import; the slots
+# for licensed intent data and web de-anon stay empty until a vendor exists.
+SOURCE_REGISTRY: dict[str, SignalSource] = {}
+
+
+def register_source(source: SignalSource) -> None:
+    SOURCE_REGISTRY[source.source_type] = source
 
 
 def upsert_account(session: Session, domain: str, name: str | None = None, **fields: Any) -> Account:
@@ -99,14 +108,35 @@ def record_signal(session: Session, event: SignalEvent) -> Signal | None:
     if account is not None:
         now = session.execute(text("SELECT now()")).scalar_one()
         icps = session.execute(select(Icp).where(Icp.status == "active")).scalars().all()
+        existing_leads = session.execute(
+            select(Lead).where(Lead.account_id == account.id, Lead.status == "active")
+        ).scalars().all()
         for icp in icps:
-            enqueue(
-                session,
-                "resolve_contacts",
-                {"account_id": str(account.id), "icp_id": str(icp.id)},
-                now,
-                idempotency_key=f"resolve:{account.id}:{icp.id}",
-            )
+            if existing_leads:
+                # Contacts already resolved for this account: a later signal
+                # must still reach the gate — score it directly per lead.
+                # (resolve:{account}:{icp} is a one-time key; without this,
+                # signal #2 onward would silently never be scored.)
+                for lead in existing_leads:
+                    enqueue(
+                        session,
+                        "score_and_gate",
+                        {
+                            "lead_id": str(lead.id),
+                            "icp_id": str(icp.id),
+                            "signal_id": str(signal.id),
+                        },
+                        now,
+                        idempotency_key=f"score:{lead.id}:{signal.id}",
+                    )
+            else:
+                enqueue(
+                    session,
+                    "resolve_contacts",
+                    {"account_id": str(account.id), "icp_id": str(icp.id)},
+                    now,
+                    idempotency_key=f"resolve:{account.id}:{icp.id}",
+                )
     return signal
 
 

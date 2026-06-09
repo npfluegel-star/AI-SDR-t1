@@ -89,16 +89,10 @@ class FixtureContactProvider:
         self._contacts = contacts or {}
 
     def discover_accounts(self, filters: dict[str, Any]) -> list[AccountRecord]:
-        industries = {i.lower() for i in filters.get("industries", [])}
-        bands = set(filters.get("employee_bands", []))
-        results = []
-        for account in self._accounts:
-            if industries and (account.industry or "").lower() not in industries:
-                continue
-            if bands and account.employee_band not in bands:
-                continue
-            results.append(account)
-        return results
+        # Real providers return approximate matches for a firmographic query;
+        # OUR fit scoring (scoring.fit_score) is the gate, not the provider's
+        # filtering. The fixture mirrors that by returning everything.
+        return list(self._accounts)
 
     def find_contacts(self, domain: str) -> list[ContactRecord]:
         return list(self._contacts.get(domain.lower(), []))

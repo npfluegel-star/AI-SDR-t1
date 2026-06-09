@@ -24,10 +24,19 @@ from dispatch.tasks.poll_replies import (
     on_task_dead as poll_replies_dead,
     seed_poll_replies,
 )
+from dispatch.tasks.discover_accounts import handle_discover_accounts
+from dispatch.tasks.poll_signal_source import (
+    handle_poll_signal_source,
+    on_task_dead as poll_source_dead,
+    seed_signal_pollers,
+)
+from dispatch.tasks.propose_meeting import handle_propose_meeting
 from dispatch.tasks.research_prospect import handle_research_prospect
 from dispatch.tasks.resolve_contacts import handle_resolve_contacts
 from dispatch.tasks.score_and_gate import handle_score_and_gate
 from dispatch.tasks.send_email import handle_send_email, on_task_dead as send_email_dead
+
+import dispatch.signal_sources  # noqa: F401  — registers SignalSource impls
 
 logger = logging.getLogger(__name__)
 
@@ -37,15 +46,19 @@ DeadHandler = Callable[[Session, dict[str, Any], str], None]
 HANDLERS: dict[str, Handler] = {
     "send_email": handle_send_email,
     "poll_replies": handle_poll_replies,
+    "poll_signal_source": handle_poll_signal_source,
+    "discover_accounts": handle_discover_accounts,
     "resolve_contacts": handle_resolve_contacts,
     "research_prospect": handle_research_prospect,
     "score_and_gate": handle_score_and_gate,
+    "propose_meeting": handle_propose_meeting,
 }
 
 # Called once when a task exhausts max_attempts, to settle dependent state.
 DEAD_HANDLERS: dict[str, DeadHandler] = {
     "send_email": send_email_dead,
     "poll_replies": poll_replies_dead,
+    "poll_signal_source": poll_source_dead,
 }
 
 
@@ -99,6 +112,7 @@ def run_worker(worker_id: str | None = None, once: bool = False) -> None:
 
     with session_scope() as session:
         seed_poll_replies(session)
+        seed_signal_pollers(session)
 
     while True:
         with session_scope() as session:

@@ -137,17 +137,26 @@ def test_stale_signal_never_reaches_review(session, icp):
 
 
 def test_rescoring_does_not_duplicate_review_items(session, icp):
+    from dispatch.models import Event
+
     _seed_signal(session, key="one")
     session.commit()
     _drain_queue()
-    # A second, distinct signal arrives for the same account/lead.
+    # A second, distinct signal arrives AFTER contacts are already resolved:
+    # it must still reach the gate (scored directly, since resolve/research
+    # idempotency keys are already consumed)...
     _seed_signal(session, key="two")
     session.commit()
     _drain_queue()
     session.expire_all()
 
+    scored = session.execute(
+        select(Event).where(Event.event_type == "lead.scored")
+    ).scalars().all()
+    assert len(scored) == 2  # both signals were scored
+    # ...but the review queue holds one item per (lead, icp), not duplicates.
     count = session.execute(select(text("count(*)")).select_from(ReviewItem)).scalar_one()
-    assert count == 1  # unique (lead, icp) — refreshed, not duplicated
+    assert count == 1
 
 
 def test_review_approve_creates_enrollment(session, icp):
