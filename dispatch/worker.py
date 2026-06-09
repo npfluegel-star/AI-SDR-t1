@@ -19,6 +19,11 @@ from sqlalchemy.orm import Session
 from dispatch.config import get_settings
 from dispatch.db import session_scope
 from dispatch.queue import claim_one, complete, fail, reap_stale_locks
+from dispatch.tasks.poll_replies import (
+    handle_poll_replies,
+    on_task_dead as poll_replies_dead,
+    seed_poll_replies,
+)
 from dispatch.tasks.send_email import handle_send_email, on_task_dead as send_email_dead
 
 logger = logging.getLogger(__name__)
@@ -28,11 +33,13 @@ DeadHandler = Callable[[Session, dict[str, Any], str], None]
 
 HANDLERS: dict[str, Handler] = {
     "send_email": handle_send_email,
+    "poll_replies": handle_poll_replies,
 }
 
 # Called once when a task exhausts max_attempts, to settle dependent state.
 DEAD_HANDLERS: dict[str, DeadHandler] = {
     "send_email": send_email_dead,
+    "poll_replies": poll_replies_dead,
 }
 
 
@@ -79,6 +86,9 @@ def run_worker(worker_id: str | None = None, once: bool = False) -> None:
     settings = get_settings()
     worker_id = worker_id or f"{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
     logger.info("worker %s starting (poll every %.1fs)", worker_id, settings.worker_poll_interval_seconds)
+
+    with session_scope() as session:
+        seed_poll_replies(session)
 
     while True:
         with session_scope() as session:

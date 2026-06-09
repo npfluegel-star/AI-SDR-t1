@@ -48,7 +48,7 @@ ENROLLMENT_STATES = (
 )
 MESSAGE_DIRECTIONS = ("outbound", "inbound")
 MESSAGE_STATUSES = ("queued", "sent", "bounced", "complained", "failed")
-TASK_STATUSES = ("pending", "running", "done", "failed", "dead")
+TASK_STATUSES = ("pending", "running", "done", "failed", "dead", "cancelled")
 
 
 def _check(column: str, values: tuple[str, ...]) -> CheckConstraint:
@@ -178,6 +178,14 @@ class Task(Base):
         Index("ix_tasks_status_run_at", "status", "run_at"),
         _check("status", TASK_STATUSES),
     )
+
+
+class Suppression(Base):
+    __tablename__ = "suppressions"
+
+    email: Mapped[str] = mapped_column(CITEXT, unique=True, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str | None] = mapped_column(Text)
 
 
 class Event(Base):

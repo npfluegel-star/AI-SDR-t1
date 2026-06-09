@@ -38,7 +38,8 @@ def test_happy_path_sends_and_completes(session, make_enrollment, mock_send):
         "@dispatch-test.com>"
     )
     assert message.subject == "subject Ada"
-    assert message.body == "body Acme"
+    assert message.body.startswith("body Acme")
+    assert "/unsubscribe?token=" in message.body  # CAN-SPAM footer
     assert message.sent_at is not None
 
     event_types = session.execute(select(Event.event_type).order_by(Event.created_at)).scalars().all()

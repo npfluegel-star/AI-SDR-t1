@@ -43,7 +43,7 @@ def clean_db(engine):
         conn.execute(
             text(
                 "TRUNCATE events, messages, tasks, enrollments, sequence_steps, "
-                "sequences, mailboxes, leads CASCADE"
+                "sequences, mailboxes, leads, suppressions CASCADE"
             )
         )
     yield

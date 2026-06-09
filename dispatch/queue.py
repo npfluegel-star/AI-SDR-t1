@@ -108,6 +108,26 @@ def fail(session: Session, task_id: uuid.UUID, error: str) -> Task:
     return task
 
 
+CANCEL_PENDING_SQL = text(
+    """
+    UPDATE tasks
+    SET status = 'cancelled', updated_at = now()
+    WHERE status = 'pending'
+      AND task_type = 'send_email'
+      AND payload->>'enrollment_id' = :enrollment_id
+    RETURNING id
+    """
+)
+
+
+def cancel_pending_sends(session: Session, enrollment_id: uuid.UUID) -> list[uuid.UUID]:
+    """Cancel queued sends for a halted enrollment (reply/unsubscribe/bounce)."""
+    rows = session.execute(
+        CANCEL_PENDING_SQL, {"enrollment_id": str(enrollment_id)}
+    ).scalars().all()
+    return list(rows)
+
+
 REAP_SQL = text(
     """
     UPDATE tasks

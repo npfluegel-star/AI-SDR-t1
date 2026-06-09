@@ -14,8 +14,10 @@ from sqlalchemy.orm import Session
 
 from dispatch.config import get_settings
 from dispatch.models import Enrollment, Lead, Mailbox, Message, SequenceStep
+from dispatch.replies import halt_enrollment
 from dispatch.scheduler import schedule_step
 from dispatch.senders import ses
+from dispatch.suppression import is_suppressed, unsubscribe_url
 from dispatch.transitions import record_event, transition_enrollment
 
 logger = logging.getLogger(__name__)
@@ -67,15 +69,22 @@ def handle_send_email(session: Session, payload: dict[str, Any]) -> None:
         )
     ).scalar_one()
 
-    if lead.status != "active":
+    if lead.status in ("unsubscribed", "bounced"):
         logger.info("send_email skipped: lead %s is '%s'", lead.email, lead.status)
+        halt_enrollment(session, enrollment, lead.status, f"lead status {lead.status}")
+        return
+    if is_suppressed(session, lead.email):
+        logger.info("send_email skipped: %s is on the suppression list", lead.email)
+        halt_enrollment(session, enrollment, "unsubscribed", "suppression list")
         return
 
     transition_enrollment(session, enrollment_id, "waiting", "sending", {"step": step_index})
 
     settings = get_settings()
+    unsub_url = unsubscribe_url(lead.id)
     subject = render_template(step.subject_template, lead)
     body = render_template(step.body_template, lead)
+    body = f"{body}\n\n--\nDon't want these emails? Unsubscribe: {unsub_url}\n"
     smtp_message_id = f"<{uuid.uuid4()}@{mailbox.sending_domain}>"
 
     try:
@@ -86,6 +95,7 @@ def handle_send_email(session: Session, payload: dict[str, Any]) -> None:
             subject=subject,
             body=body,
             smtp_message_id=smtp_message_id,
+            list_unsubscribe_url=unsub_url,
         )
     except Exception:
         # Back to waiting so the queue's retry (with backoff) can re-run cleanly.
