@@ -2,15 +2,18 @@ import logging
 from datetime import timedelta
 
 import typer
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from dispatch.config import get_settings
 from dispatch.db import session_scope
 from dispatch.models import Enrollment, Event, Lead, Mailbox, Message, Sequence, SequenceStep, Task
 from dispatch.queue import enqueue
+from dispatch.scheduler import schedule_step
 from dispatch.transitions import record_event
 
 app = typer.Typer(help="Dispatch: self-built AI SDR")
+sequence_app = typer.Typer(help="Manage sequences")
+app.add_typer(sequence_app, name="sequence")
 
 CHECKPOINT1_SEQUENCE = "checkpoint-1"
 CHECKPOINT1_SUBJECT = "this is dispatch checkpoint 1"
@@ -113,6 +116,81 @@ def enroll_test_lead(
         typer.echo(f"mailbox    {mailbox.id}  {mailbox.address}")
         typer.echo(f"enrollment {enrollment.id}  state=waiting")
         typer.echo(f"task       {task.id}  run_at={run_at:%Y-%m-%d %H:%M:%S%z}")
+
+
+@sequence_app.command("create")
+def sequence_create(name: str = typer.Option(...)) -> None:
+    """Create an empty sequence in 'active' status."""
+    with session_scope() as session:
+        sequence = Sequence(name=name, status="active")
+        session.add(sequence)
+        session.flush()
+        typer.echo(f"sequence {sequence.id}  {name}")
+
+
+@sequence_app.command("add-step")
+def sequence_add_step(
+    sequence: str = typer.Option(..., help="Sequence name"),
+    delay_hours: int = typer.Option(0, help="Delay after the previous step"),
+    subject: str = typer.Option(...),
+    body: str = typer.Option(...),
+) -> None:
+    """Append a step to a sequence. Templates may use {first_name}, {company}, ..."""
+    with session_scope() as session:
+        seq = session.execute(select(Sequence).where(Sequence.name == sequence)).scalar_one()
+        next_index = session.execute(
+            select(func.coalesce(func.max(SequenceStep.step_index) + 1, 0)).where(
+                SequenceStep.sequence_id == seq.id
+            )
+        ).scalar_one()
+        step = SequenceStep(
+            sequence_id=seq.id,
+            step_index=next_index,
+            delay_hours=delay_hours,
+            subject_template=subject,
+            body_template=body,
+        )
+        session.add(step)
+        session.flush()
+        typer.echo(f"step {step.id}  index={next_index} delay={delay_hours}h")
+
+
+@app.command()
+def enroll(
+    email: str = typer.Option(...),
+    sequence: str = typer.Option(..., help="Sequence name"),
+) -> None:
+    """Enroll a lead into a sequence; step 0 is scheduled into the send window."""
+    with session_scope() as session:
+        lead = _get_or_create_lead(session, email)
+        mailbox = _get_or_create_mailbox(session)
+        seq = session.execute(select(Sequence).where(Sequence.name == sequence)).scalar_one()
+        step0 = session.execute(
+            select(SequenceStep).where(
+                SequenceStep.sequence_id == seq.id, SequenceStep.step_index == 0
+            )
+        ).scalar_one()
+
+        existing = session.execute(
+            select(Enrollment).where(
+                Enrollment.lead_id == lead.id, Enrollment.sequence_id == seq.id
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            typer.echo(f"enrollment already exists ({existing.id}, state={existing.state})")
+            return
+
+        enrollment = Enrollment(
+            lead_id=lead.id, sequence_id=seq.id, mailbox_id=mailbox.id, state="waiting"
+        )
+        session.add(enrollment)
+        session.flush()
+        record_event(
+            session, "enrollment", enrollment.id, "enrollment.waiting",
+            {"from": None, "to": "waiting", "lead": email, "sequence": sequence},
+        )
+        run_at = schedule_step(session, enrollment, lead, step0)
+        typer.echo(f"enrollment {enrollment.id}  first send at {run_at:%Y-%m-%d %H:%M %Z}")
 
 
 @app.command()

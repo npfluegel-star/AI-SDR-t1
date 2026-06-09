@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from dispatch.config import get_settings
 from dispatch.models import Enrollment, Lead, Mailbox, Message, SequenceStep
+from dispatch.scheduler import schedule_step
 from dispatch.senders import ses
 from dispatch.transitions import record_event, transition_enrollment
 
@@ -114,7 +115,28 @@ def handle_send_email(session: Session, payload: dict[str, Any]) -> None:
         {"enrollment_id": str(enrollment_id), "step": step_index, "to": lead.email},
     )
 
-    transition_enrollment(session, enrollment_id, "sending", "completed", {"step": step_index})
+    next_step = session.execute(
+        select(SequenceStep).where(
+            SequenceStep.sequence_id == enrollment.sequence_id,
+            SequenceStep.step_index == step_index + 1,
+        )
+    ).scalar_one_or_none()
+    if next_step is None:
+        transition_enrollment(session, enrollment_id, "sending", "completed", {"step": step_index})
+        return
+
+    enrollment.current_step = step_index + 1
+    transition_enrollment(
+        session, enrollment_id, "sending", "waiting", {"step": step_index, "next_step": step_index + 1}
+    )
+    run_at = schedule_step(session, enrollment, lead, next_step, base_time=sent_at)
+    record_event(
+        session,
+        "enrollment",
+        enrollment_id,
+        "enrollment.step_scheduled",
+        {"step": step_index + 1, "run_at": run_at.isoformat()},
+    )
 
 
 def on_task_dead(session: Session, payload: dict[str, Any], error: str) -> None:

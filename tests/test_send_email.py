@@ -117,6 +117,39 @@ def test_dead_task_fails_enrollment(session, make_enrollment):
     assert event.data["error"] == "gave up"
 
 
+def test_multi_step_schedules_next_step(session, make_enrollment, mock_send, db_now):
+    enrollment = make_enrollment(
+        steps=[(0, "step zero", "body zero"), (1, "step one", "body one")]
+    )
+    handle_send_email(session, {"enrollment_id": str(enrollment.id)})
+    session.commit()
+    session.expire_all()
+
+    refreshed = session.get(Enrollment, enrollment.id)
+    assert refreshed.state == "waiting"
+    assert refreshed.current_step == 1
+    assert refreshed.next_run_at is not None
+
+    task = session.execute(
+        select(Task).where(Task.idempotency_key == f"send:{enrollment.id}:step:1")
+    ).scalar_one()
+    assert task.status == "pending"
+    assert task.run_at == refreshed.next_run_at
+    # delay_hours=24 then clamped into the 9-17 weekday window: never < 24h out.
+    assert task.run_at - db_now() >= timedelta(hours=23, minutes=59)
+
+    # Step 1 goes out and the enrollment finishes.
+    handle_send_email(session, {"enrollment_id": str(enrollment.id)})
+    session.commit()
+    session.expire_all()
+    assert session.get(Enrollment, enrollment.id).state == "completed"
+    assert mock_send.call_count == 2
+    subjects = session.execute(
+        select(Message.subject).order_by(Message.created_at)
+    ).scalars().all()
+    assert subjects == ["step zero", "step one"]
+
+
 def test_illegal_transition_raises(session, make_enrollment):
     enrollment = make_enrollment(state="completed")
     with pytest.raises(IllegalTransitionError):
