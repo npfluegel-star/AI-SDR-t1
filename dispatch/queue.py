@@ -108,6 +108,27 @@ def fail(session: Session, task_id: uuid.UUID, error: str) -> Task:
     return task
 
 
+class Reschedule(Exception):
+    """Raised by a handler to push the task to a later run_at without counting
+    the claim as a failed attempt (e.g. mailbox daily cap reached)."""
+
+    def __init__(self, run_at: datetime, reason: str):
+        super().__init__(reason)
+        self.run_at = run_at
+        self.reason = reason
+
+
+def reschedule(session: Session, task_id: uuid.UUID, run_at: datetime) -> Task:
+    """Return a claimed task to pending at a later time, refunding the attempt."""
+    task = _get_fresh(session, task_id)
+    task.status = "pending"
+    task.run_at = run_at
+    task.attempts = max(task.attempts - 1, 0)
+    task.locked_at = None
+    task.locked_by = None
+    return task
+
+
 CANCEL_PENDING_SQL = text(
     """
     UPDATE tasks

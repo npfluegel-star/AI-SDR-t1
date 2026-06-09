@@ -12,6 +12,7 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy import func, select
 
 from dispatch.db import session_scope
+from dispatch.mailboxes import handle_delivery_failure, pick_mailbox
 from dispatch.models import Enrollment, Lead, Mailbox, Sequence, SequenceStep
 from dispatch.replies import InboundEmail, halt_enrollments_for_lead, ingest_inbound
 from dispatch.scheduler import schedule_step
@@ -137,9 +138,9 @@ def create_enrollment(body: EnrollmentIn) -> EnrollmentOut:
         ).scalar_one_or_none()
         if existing is not None:
             raise HTTPException(409, "lead already enrolled in this sequence")
-        mailbox = session.execute(select(Mailbox).limit(1)).scalar_one_or_none()
+        mailbox = pick_mailbox(session)
         if mailbox is None:
-            raise HTTPException(409, "no mailbox configured")
+            raise HTTPException(409, "no healthy mailbox with available capacity")
 
         enrollment = Enrollment(
             lead_id=lead.id,
@@ -221,3 +222,45 @@ async def ses_inbound(request: Request) -> dict[str, str]:
     with session_scope() as session:
         message = ingest_inbound(session, inbound, source="sns")
     return {"status": "ingested" if message is not None else "unmatched"}
+
+
+@app.post("/webhooks/ses-notifications")
+async def ses_notifications(request: Request) -> dict[str, str]:
+    """SES bounce/complaint notifications (SES -> SNS -> here)."""
+    envelope = json.loads(await request.body())
+    msg_type = envelope.get("Type")
+
+    if msg_type == "SubscriptionConfirmation":
+        async with httpx.AsyncClient() as client:
+            await client.get(envelope["SubscribeURL"])
+        return {"status": "subscription confirmed"}
+
+    if msg_type != "Notification":
+        raise HTTPException(400, f"unsupported SNS message type: {msg_type}")
+
+    notification = json.loads(envelope["Message"])
+    kind = notification.get("notificationType")
+    if kind not in ("Bounce", "Complaint"):
+        return {"status": "ignored"}
+
+    with session_scope() as session:
+        if kind == "Bounce":
+            is_hard = notification.get("bounce", {}).get("bounceType") == "Permanent"
+            recipients = [
+                r["emailAddress"] for r in notification["bounce"]["bouncedRecipients"]
+            ]
+            handle_delivery_failure(
+                session,
+                mail=notification.get("mail", {}),
+                recipients=recipients,
+                kind="bounce" if is_hard else "soft_bounce",
+            )
+        else:
+            recipients = [
+                r["emailAddress"]
+                for r in notification["complaint"]["complainedRecipients"]
+            ]
+            handle_delivery_failure(
+                session, mail=notification.get("mail", {}), recipients=recipients, kind="complaint"
+            )
+    return {"status": "processed"}

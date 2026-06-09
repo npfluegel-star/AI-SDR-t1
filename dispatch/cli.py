@@ -7,6 +7,7 @@ from sqlalchemy import func, select, text
 from dispatch.config import get_settings
 from dispatch.db import session_scope
 from dispatch.models import Enrollment, Event, Lead, Mailbox, Message, Sequence, SequenceStep, Task
+from dispatch.mailboxes import pause_mailbox, pick_mailbox, resume_mailbox
 from dispatch.queue import enqueue
 from dispatch.scheduler import schedule_step
 from dispatch.transitions import record_event
@@ -14,6 +15,8 @@ from dispatch.transitions import record_event
 app = typer.Typer(help="Dispatch: self-built AI SDR")
 sequence_app = typer.Typer(help="Manage sequences")
 app.add_typer(sequence_app, name="sequence")
+mailbox_app = typer.Typer(help="Manage the mailbox pool")
+app.add_typer(mailbox_app, name="mailbox")
 
 CHECKPOINT1_SEQUENCE = "checkpoint-1"
 CHECKPOINT1_SUBJECT = "this is dispatch checkpoint 1"
@@ -118,6 +121,56 @@ def enroll_test_lead(
         typer.echo(f"task       {task.id}  run_at={run_at:%Y-%m-%d %H:%M:%S%z}")
 
 
+@mailbox_app.command("add")
+def mailbox_add(
+    address: str = typer.Option(...),
+    display_name: str = typer.Option(None),
+    daily_cap: int = typer.Option(20),
+) -> None:
+    """Add a mailbox to the sending pool."""
+    with session_scope() as session:
+        mailbox = Mailbox(
+            address=address,
+            display_name=display_name,
+            sending_domain=address.split("@", 1)[-1],
+            daily_cap=daily_cap,
+        )
+        session.add(mailbox)
+        session.flush()
+        record_event(session, "mailbox", mailbox.id, "mailbox.created", {"address": address})
+        typer.echo(f"mailbox {mailbox.id}  {address} cap={daily_cap}/day")
+
+
+@mailbox_app.command("list")
+def mailbox_list() -> None:
+    with session_scope() as session:
+        mailboxes = session.execute(select(Mailbox).order_by(Mailbox.created_at)).scalars().all()
+        _print_table(
+            "mailboxes", ["id", "address", "health", "sent_today", "cap", "paused_reason"],
+            [
+                [str(m.id), str(m.address), m.health, str(m.sent_today), str(m.daily_cap),
+                 m.paused_reason or ""]
+                for m in mailboxes
+            ],
+        )
+
+
+@mailbox_app.command("pause")
+def mailbox_pause(address: str = typer.Option(...), reason: str = typer.Option("manual")) -> None:
+    with session_scope() as session:
+        mailbox = session.execute(select(Mailbox).where(Mailbox.address == address)).scalar_one()
+        pause_mailbox(session, mailbox, reason)
+        typer.echo(f"paused {address}")
+
+
+@mailbox_app.command("resume")
+def mailbox_resume(address: str = typer.Option(...)) -> None:
+    with session_scope() as session:
+        mailbox = session.execute(select(Mailbox).where(Mailbox.address == address)).scalar_one()
+        resume_mailbox(session, mailbox)
+        typer.echo(f"resumed {address}")
+
+
 @sequence_app.command("create")
 def sequence_create(name: str = typer.Option(...)) -> None:
     """Create an empty sequence in 'active' status."""
@@ -167,7 +220,7 @@ def enroll(
     """Enroll a lead into a sequence; step 0 is scheduled into the send window."""
     with session_scope() as session:
         lead = _get_or_create_lead(session, email)
-        mailbox = _get_or_create_mailbox(session)
+        mailbox = pick_mailbox(session) or _get_or_create_mailbox(session)
         seq = session.execute(select(Sequence).where(Sequence.name == sequence)).scalar_one()
         step0 = session.execute(
             select(SequenceStep).where(

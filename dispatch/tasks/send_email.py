@@ -7,14 +7,17 @@ never produce a second email when the task is retried.
 
 import logging
 import uuid
+from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from dispatch.config import get_settings
+from dispatch.mailboxes import reserve_send
 from dispatch.models import Enrollment, Lead, Mailbox, Message, SequenceStep
 from dispatch.personalize import generate_copy
+from dispatch.queue import Reschedule
 from dispatch.replies import halt_enrollment
 from dispatch.scheduler import schedule_step
 from dispatch.senders import ses
@@ -78,6 +81,17 @@ def handle_send_email(session: Session, payload: dict[str, Any]) -> None:
         logger.info("send_email skipped: %s is on the suppression list", lead.email)
         halt_enrollment(session, enrollment, "unsubscribed", "suppression list")
         return
+
+    reservation = reserve_send(session, mailbox.id)
+    if not reservation.ok:
+        retry_at = reservation.retry_at or (
+            session.execute(text("SELECT now()")).scalar_one() + timedelta(hours=1)
+        )
+        logger.info(
+            "send_email deferred: mailbox %s (%s), retrying at %s",
+            mailbox.address, reservation.reason, retry_at,
+        )
+        raise Reschedule(retry_at, reservation.reason or "mailbox unavailable")
 
     transition_enrollment(session, enrollment_id, "waiting", "sending", {"step": step_index})
 

@@ -16,7 +16,7 @@ from dispatch.models import Enrollment, Event
 LEGAL_TRANSITIONS: dict[str, set[str]] = {
     "active": {"waiting", "replied", "bounced", "unsubscribed"},
     "waiting": {"sending", "failed", "replied", "bounced", "unsubscribed"},
-    "sending": {"completed", "waiting", "failed"},
+    "sending": {"completed", "waiting", "failed", "replied", "bounced", "unsubscribed"},
 }
 
 
@@ -50,7 +50,10 @@ def transition_enrollment(
 ) -> Enrollment:
     """Validate and apply a state transition, locking the row and writing an event."""
     enrollment = session.execute(
-        select(Enrollment).where(Enrollment.id == enrollment_id).with_for_update()
+        select(Enrollment)
+        .where(Enrollment.id == enrollment_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one()
     if enrollment.state != from_state:
         raise IllegalTransitionError(

@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from dispatch.config import get_settings
 from dispatch.db import session_scope
-from dispatch.queue import claim_one, complete, fail, reap_stale_locks
+from dispatch.queue import Reschedule, claim_one, complete, fail, reap_stale_locks, reschedule
 from dispatch.tasks.poll_replies import (
     handle_poll_replies,
     on_task_dead as poll_replies_dead,
@@ -65,6 +65,10 @@ def process_one(worker_id: str) -> bool:
     try:
         with session_scope() as session:
             handler(session, task.payload)
+    except Reschedule as resched:
+        with session_scope() as session:
+            reschedule(session, task.id, resched.run_at)
+        logger.info("task %s rescheduled to %s: %s", task.id, resched.run_at, resched.reason)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         logger.warning("task %s failed: %s\n%s", task.id, error, traceback.format_exc())
