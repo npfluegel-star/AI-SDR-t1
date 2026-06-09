@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     # Variant selection (checkpoint 6)
     variant_epsilon: float = 0.1
 
+    # Phase 2: global kill switch for autonomous enrollment (AUTOPILOT_ENABLED=false
+    # stops every auto-enroll regardless of per-ICP flags)
+    autopilot_enabled: bool = True
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -24,6 +24,9 @@ from dispatch.tasks.poll_replies import (
     on_task_dead as poll_replies_dead,
     seed_poll_replies,
 )
+from dispatch.tasks.research_prospect import handle_research_prospect
+from dispatch.tasks.resolve_contacts import handle_resolve_contacts
+from dispatch.tasks.score_and_gate import handle_score_and_gate
 from dispatch.tasks.send_email import handle_send_email, on_task_dead as send_email_dead
 
 logger = logging.getLogger(__name__)
@@ -34,6 +37,9 @@ DeadHandler = Callable[[Session, dict[str, Any], str], None]
 HANDLERS: dict[str, Handler] = {
     "send_email": handle_send_email,
     "poll_replies": handle_poll_replies,
+    "resolve_contacts": handle_resolve_contacts,
+    "research_prospect": handle_research_prospect,
+    "score_and_gate": handle_score_and_gate,
 }
 
 # Called once when a task exhausts max_attempts, to settle dependent state.

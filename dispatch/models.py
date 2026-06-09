@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -35,6 +36,18 @@ class Base(DeclarativeBase):
 
 
 LEAD_STATUSES = ("active", "unsubscribed", "bounced")
+ACCOUNT_STATUSES = ("candidate", "qualified", "rejected")
+ICP_STATUSES = ("active", "paused", "archived")
+SIGNAL_TYPES = (
+    "funding",
+    "job_change",
+    "hiring",
+    "tech_adopt",
+    "news",
+    "intent_licensed",  # licensed intent firehose — slot only, no implementation
+    "web_visit",  # website de-anonymization — slot only, no implementation
+)
+REVIEW_STATUSES = ("pending", "approved", "rejected")
 MAILBOX_HEALTHS = ("healthy", "warming", "paused")
 SEQUENCE_STATUSES = ("draft", "active", "archived")
 ENROLLMENT_STATES = (
@@ -72,6 +85,7 @@ class Lead(Base):
     enrichment: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
 
     __table_args__ = (_check("status", LEAD_STATUSES),)
 
@@ -219,3 +233,119 @@ class Event(Base):
     )
 
     __table_args__ = (Index("ix_events_entity", "entity_type", "entity_id"),)
+
+
+class Account(Base):
+    __tablename__ = "accounts"
+
+    domain: Mapped[str] = mapped_column(CITEXT, unique=True, nullable=False)
+    name: Mapped[str | None] = mapped_column(Text)
+    industry: Mapped[str | None] = mapped_column(Text)
+    employee_band: Mapped[str | None] = mapped_column(Text)
+    hq_country: Mapped[str | None] = mapped_column(Text)
+    firmographics: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    fit_score: Mapped[float | None] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="candidate")
+
+    __table_args__ = (_check("status", ACCOUNT_STATUSES),)
+
+
+class Icp(Base):
+    __tablename__ = "icps"
+
+    name: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    # industries, employee_bands, countries, target_titles, negative_titles
+    filters: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    sequence_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sequences.id"), nullable=False)
+    signal_weights: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    auto_enroll: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")  # DRY-RUN safety
+    )
+    daily_enroll_cap: Mapped[int] = mapped_column(Integer, nullable=False, server_default="10")
+    enrolled_today: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    enroll_reset_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="active")
+
+    __table_args__ = (_check("status", ICP_STATUSES),)
+
+
+class Signal(Base):
+    """Append-only. Timing is the whole game — freshness decays off event_at."""
+
+    __tablename__ = "signals"
+
+    account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    lead_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("leads.id"))
+    signal_type: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    strength: Mapped[float] = mapped_column(Float, nullable=False, server_default="1.0")
+    detected_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=text("now()")
+    )
+    event_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    dedup_key: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+
+    __table_args__ = (
+        Index("ix_signals_account_detected", "account_id", "detected_at"),
+        Index("ix_signals_type_event", "signal_type", "event_at"),
+        _check("signal_type", SIGNAL_TYPES),
+    )
+
+
+class SignalSourceConfig(Base):
+    __tablename__ = "signal_sources"
+
+    name: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    source_type: Mapped[str] = mapped_column(Text, nullable=False)
+    config: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    cursor: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    poll_interval_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="60"
+    )
+
+
+class ResearchRun(Base):
+    __tablename__ = "research_runs"
+
+    lead_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("leads.id"), nullable=False)
+    sources: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    dossier: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    model: Mapped[str | None] = mapped_column(Text)
+    token_cost: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+
+
+class ReviewItem(Base):
+    """DRY-RUN gate output: a proposed enrollment awaiting human approval."""
+
+    __tablename__ = "review_items"
+
+    lead_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("leads.id"), nullable=False)
+    icp_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("icps.id"), nullable=False)
+    signal_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("signals.id"))
+    score: Mapped[float] = mapped_column(Float, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="pending")
+    reason: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        UniqueConstraint("lead_id", "icp_id"),
+        _check("status", REVIEW_STATUSES),
+    )
