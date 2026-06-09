@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     ForeignKey,
     Index,
@@ -109,6 +110,9 @@ class SequenceStep(Base):
     delay_hours: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     subject_template: Mapped[str] = mapped_column(Text, nullable=False)
     body_template: Mapped[str] = mapped_column(Text, nullable=False)
+    personalize: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
 
     __table_args__ = (UniqueConstraint("sequence_id", "step_index"),)
 

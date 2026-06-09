@@ -91,7 +91,7 @@ def test_ses_error_returns_enrollment_to_waiting_and_task_retries(session, make_
     ):
         with pytest.raises(RuntimeError):
             handle_send_email(session, {"enrollment_id": str(enrollment.id)})
-        session.commit()
+        session.rollback()  # the worker rolls back the failed handler transaction
 
     failed = fail(session, task.id, "MessageRejected: Email address is not verified")
     session.commit()

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from dispatch.config import get_settings
 from dispatch.models import Enrollment, Lead, Mailbox, Message, SequenceStep
+from dispatch.personalize import generate_copy
 from dispatch.replies import halt_enrollment
 from dispatch.scheduler import schedule_step
 from dispatch.senders import ses
@@ -82,10 +83,28 @@ def handle_send_email(session: Session, payload: dict[str, Any]) -> None:
 
     settings = get_settings()
     unsub_url = unsubscribe_url(lead.id)
-    subject = render_template(step.subject_template, lead)
-    body = render_template(step.body_template, lead)
+    if step.personalize:
+        copy = generate_copy(lead, step)
+        subject, body = copy.subject, copy.body
+    else:
+        subject = render_template(step.subject_template, lead)
+        body = render_template(step.body_template, lead)
     body = f"{body}\n\n--\nDon't want these emails? Unsubscribe: {unsub_url}\n"
     smtp_message_id = f"<{uuid.uuid4()}@{mailbox.sending_domain}>"
+
+    # The exact copy goes on the message row before the SES call.
+    message = Message(
+        enrollment_id=enrollment_id,
+        lead_id=lead.id,
+        mailbox_id=mailbox.id,
+        direction="outbound",
+        subject=subject,
+        body=body,
+        smtp_message_id=smtp_message_id,
+        status="queued",
+    )
+    session.add(message)
+    session.flush()
 
     try:
         provider_message_id = ses.send_raw(
@@ -99,24 +118,13 @@ def handle_send_email(session: Session, payload: dict[str, Any]) -> None:
         )
     except Exception:
         # Back to waiting so the queue's retry (with backoff) can re-run cleanly.
+        # The handler transaction rolls back, discarding the queued message row.
         transition_enrollment(session, enrollment_id, "sending", "waiting", {"step": step_index})
         raise
 
-    sent_at = session.execute(text("SELECT now()")).scalar_one()
-    message = Message(
-        enrollment_id=enrollment_id,
-        lead_id=lead.id,
-        mailbox_id=mailbox.id,
-        direction="outbound",
-        subject=subject,
-        body=body,
-        provider_message_id=provider_message_id,
-        smtp_message_id=smtp_message_id,
-        sent_at=sent_at,
-        status="sent",
-    )
-    session.add(message)
-    session.flush()
+    message.provider_message_id = provider_message_id
+    message.sent_at = session.execute(text("SELECT now()")).scalar_one()
+    message.status = "sent"
     record_event(
         session,
         "message",
@@ -139,7 +147,7 @@ def handle_send_email(session: Session, payload: dict[str, Any]) -> None:
     transition_enrollment(
         session, enrollment_id, "sending", "waiting", {"step": step_index, "next_step": step_index + 1}
     )
-    run_at = schedule_step(session, enrollment, lead, next_step, base_time=sent_at)
+    run_at = schedule_step(session, enrollment, lead, next_step, base_time=message.sent_at)
     record_event(
         session,
         "enrollment",

@@ -30,7 +30,7 @@ class Settings(BaseSettings):
 
     # Anthropic personalization (checkpoint 4)
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-sonnet-4-6"
+    anthropic_model: str = "claude-opus-4-8"
 
     # Variant selection (checkpoint 6)
     variant_epsilon: float = 0.1

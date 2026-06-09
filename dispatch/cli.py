@@ -134,6 +134,9 @@ def sequence_add_step(
     delay_hours: int = typer.Option(0, help="Delay after the previous step"),
     subject: str = typer.Option(...),
     body: str = typer.Option(...),
+    personalize: bool = typer.Option(
+        False, help="Treat subject/body as LLM instructions instead of literal templates"
+    ),
 ) -> None:
     """Append a step to a sequence. Templates may use {first_name}, {company}, ..."""
     with session_scope() as session:
@@ -149,10 +152,11 @@ def sequence_add_step(
             delay_hours=delay_hours,
             subject_template=subject,
             body_template=body,
+            personalize=personalize,
         )
         session.add(step)
         session.flush()
-        typer.echo(f"step {step.id}  index={next_index} delay={delay_hours}h")
+        typer.echo(f"step {step.id}  index={next_index} delay={delay_hours}h personalize={personalize}")
 
 
 @app.command()
