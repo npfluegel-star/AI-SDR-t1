@@ -1,0 +1,197 @@
+import logging
+from datetime import timedelta
+
+import typer
+from sqlalchemy import select, text
+
+from dispatch.config import get_settings
+from dispatch.db import session_scope
+from dispatch.models import Enrollment, Event, Lead, Mailbox, Message, Sequence, SequenceStep, Task
+from dispatch.queue import enqueue
+from dispatch.transitions import record_event
+
+app = typer.Typer(help="Dispatch: self-built AI SDR")
+
+CHECKPOINT1_SEQUENCE = "checkpoint-1"
+CHECKPOINT1_SUBJECT = "this is dispatch checkpoint 1"
+CHECKPOINT1_BODY = (
+    "Hi {first_name},\n\n"
+    "This is dispatch checkpoint 1: a real email sent by a Postgres-backed\n"
+    "task queue through Amazon SES.\n\n"
+    "- dispatch\n"
+)
+
+
+def _get_or_create_mailbox(session) -> Mailbox:
+    settings = get_settings()
+    mailbox = session.execute(
+        select(Mailbox).where(Mailbox.address == settings.from_address)
+    ).scalar_one_or_none()
+    if mailbox is None:
+        mailbox = Mailbox(
+            address=settings.from_address,
+            display_name=settings.from_display_name,
+            sending_domain=settings.from_address.split("@", 1)[-1],
+        )
+        session.add(mailbox)
+        session.flush()
+        record_event(session, "mailbox", mailbox.id, "mailbox.created", {"address": mailbox.address})
+    return mailbox
+
+
+def _get_or_create_lead(session, email: str) -> Lead:
+    lead = session.execute(select(Lead).where(Lead.email == email)).scalar_one_or_none()
+    if lead is None:
+        lead = Lead(email=email, first_name="Test", last_name="Lead")
+        session.add(lead)
+        session.flush()
+        record_event(session, "lead", lead.id, "lead.created", {"email": email})
+    return lead
+
+
+@app.command()
+def enroll_test_lead(
+    email: str = typer.Option(..., help="Recipient address (must be SES-verified in sandbox)"),
+    send_in: int = typer.Option(120, help="Seconds from now to send"),
+) -> None:
+    """Create a test lead + single-step sequence + enrollment, and enqueue the send."""
+    with session_scope() as session:
+        lead = _get_or_create_lead(session, email)
+        mailbox = _get_or_create_mailbox(session)
+
+        sequence = session.execute(
+            select(Sequence).where(Sequence.name == CHECKPOINT1_SEQUENCE)
+        ).scalar_one_or_none()
+        if sequence is None:
+            sequence = Sequence(name=CHECKPOINT1_SEQUENCE, status="active")
+            session.add(sequence)
+            session.flush()
+            session.add(
+                SequenceStep(
+                    sequence_id=sequence.id,
+                    step_index=0,
+                    delay_hours=0,
+                    subject_template=CHECKPOINT1_SUBJECT,
+                    body_template=CHECKPOINT1_BODY,
+                )
+            )
+
+        existing = session.execute(
+            select(Enrollment).where(
+                Enrollment.lead_id == lead.id, Enrollment.sequence_id == sequence.id
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            typer.echo(f"enrollment already exists ({existing.id}, state={existing.state}); nothing to do")
+            return
+
+        now = session.execute(text("SELECT now()")).scalar_one()
+        run_at = now + timedelta(seconds=send_in)
+        enrollment = Enrollment(
+            lead_id=lead.id,
+            sequence_id=sequence.id,
+            mailbox_id=mailbox.id,
+            state="waiting",
+            current_step=0,
+            next_run_at=run_at,
+        )
+        session.add(enrollment)
+        session.flush()
+        record_event(
+            session, "enrollment", enrollment.id, "enrollment.waiting",
+            {"from": None, "to": "waiting", "lead": email},
+        )
+
+        task = enqueue(
+            session,
+            "send_email",
+            {"enrollment_id": str(enrollment.id)},
+            run_at,
+            idempotency_key=f"send:{enrollment.id}:step:0",
+        )
+        typer.echo(f"lead       {lead.id}  {email}")
+        typer.echo(f"mailbox    {mailbox.id}  {mailbox.address}")
+        typer.echo(f"enrollment {enrollment.id}  state=waiting")
+        typer.echo(f"task       {task.id}  run_at={run_at:%Y-%m-%d %H:%M:%S%z}")
+
+
+@app.command()
+def run_worker() -> None:
+    """Run the worker poll loop (Ctrl-C to stop)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    from dispatch.worker import run_worker as _run
+
+    _run()
+
+
+def _print_table(title: str, headers: list[str], rows: list[list[str]]) -> None:
+    typer.echo(f"\n== {title} ==")
+    if not rows:
+        typer.echo("(none)")
+        return
+    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    typer.echo("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)))
+    for row in rows:
+        typer.echo("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+
+
+def _short(value: object, n: int = 36) -> str:
+    s = str(value) if value is not None else ""
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+@app.command()
+def status() -> None:
+    """Print leads, enrollments, tasks, messages, and recent events."""
+    with session_scope() as session:
+        leads = session.execute(select(Lead).order_by(Lead.created_at)).scalars().all()
+        _print_table(
+            "leads", ["id", "email", "status"],
+            [[str(l.id), str(l.email), l.status] for l in leads],
+        )
+
+        enrollments = session.execute(select(Enrollment).order_by(Enrollment.created_at)).scalars().all()
+        _print_table(
+            "enrollments", ["id", "state", "step", "next_run_at"],
+            [
+                [str(e.id), e.state, str(e.current_step),
+                 f"{e.next_run_at:%Y-%m-%d %H:%M:%S}" if e.next_run_at else ""]
+                for e in enrollments
+            ],
+        )
+
+        tasks = session.execute(select(Task).order_by(Task.created_at)).scalars().all()
+        _print_table(
+            "tasks", ["id", "type", "status", "attempts", "run_at", "last_error"],
+            [
+                [str(t.id), t.task_type, t.status, f"{t.attempts}/{t.max_attempts}",
+                 f"{t.run_at:%Y-%m-%d %H:%M:%S}", _short(t.last_error, 48)]
+                for t in tasks
+            ],
+        )
+
+        messages = session.execute(select(Message).order_by(Message.created_at)).scalars().all()
+        _print_table(
+            "messages", ["id", "dir", "status", "subject", "provider_message_id"],
+            [
+                [str(m.id), m.direction, m.status, _short(m.subject, 32), _short(m.provider_message_id, 40)]
+                for m in messages
+            ],
+        )
+
+        events = (
+            session.execute(select(Event).order_by(Event.created_at.desc()).limit(20))
+            .scalars().all()
+        )
+        _print_table(
+            "recent events", ["at", "entity", "event", "data"],
+            [
+                [f"{ev.created_at:%H:%M:%S}", f"{ev.entity_type}:{_short(ev.entity_id, 8)}",
+                 ev.event_type, _short(ev.data, 60)]
+                for ev in events
+            ],
+        )
+
+
+if __name__ == "__main__":
+    app()
