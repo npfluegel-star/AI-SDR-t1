@@ -12,10 +12,10 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy import func, select
 
 from dispatch.db import session_scope
-from dispatch.mailboxes import handle_delivery_failure, pick_mailbox
+from dispatch.enrolling import EnrollmentBlocked, create_enrollment
+from dispatch.mailboxes import handle_delivery_failure
 from dispatch.models import Enrollment, Lead, Mailbox, Sequence, SequenceStep
 from dispatch.replies import InboundEmail, halt_enrollments_for_lead, ingest_inbound
-from dispatch.scheduler import schedule_step
 from dispatch.suppression import suppress, verify_unsubscribe_token
 from dispatch.tasks.poll_replies import parse_email_message
 from dispatch.transitions import record_event
@@ -118,44 +118,23 @@ class EnrollmentOut(BaseModel):
 
 
 @app.post("/enrollments", response_model=EnrollmentOut, status_code=201)
-def create_enrollment(body: EnrollmentIn) -> EnrollmentOut:
+def post_enrollment(body: EnrollmentIn) -> EnrollmentOut:
     with session_scope() as session:
         lead = session.get(Lead, body.lead_id)
         if lead is None:
             raise HTTPException(404, "lead not found")
-        step0 = session.execute(
-            select(SequenceStep).where(
-                SequenceStep.sequence_id == body.sequence_id, SequenceStep.step_index == 0
-            )
-        ).scalar_one_or_none()
-        if step0 is None:
-            raise HTTPException(404, "sequence not found or has no steps")
-        existing = session.execute(
-            select(Enrollment).where(
-                Enrollment.lead_id == body.lead_id,
-                Enrollment.sequence_id == body.sequence_id,
-            )
-        ).scalar_one_or_none()
-        if existing is not None:
+        try:
+            result = create_enrollment(session, lead, body.sequence_id)
+        except EnrollmentBlocked as blocked:
+            raise HTTPException(409, str(blocked))
+        if not result.created:
             raise HTTPException(409, "lead already enrolled in this sequence")
-        mailbox = pick_mailbox(session)
-        if mailbox is None:
-            raise HTTPException(409, "no healthy mailbox with available capacity")
-
-        enrollment = Enrollment(
-            lead_id=lead.id,
-            sequence_id=body.sequence_id,
-            mailbox_id=mailbox.id,
-            state="waiting",
+        enrollment = result.enrollment
+        return EnrollmentOut(
+            id=enrollment.id,
+            state=enrollment.state,
+            next_run_at=enrollment.next_run_at.isoformat() if enrollment.next_run_at else None,
         )
-        session.add(enrollment)
-        session.flush()
-        record_event(
-            session, "enrollment", enrollment.id, "enrollment.waiting",
-            {"from": None, "to": "waiting", "lead": lead.email},
-        )
-        run_at = schedule_step(session, enrollment, lead, step0)
-        return EnrollmentOut(id=enrollment.id, state="waiting", next_run_at=run_at.isoformat())
 
 
 @app.get("/unsubscribe", response_class=PlainTextResponse)

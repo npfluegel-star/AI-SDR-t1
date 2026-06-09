@@ -109,6 +109,42 @@ unsubscribes and hard bounces land on a suppression list that is re-checked at
 send time. Mailboxes rotate per enrollment, enforce their daily caps at send
 time, and auto-pause on complaints or elevated bounce rates.
 
+## Phase 2: sourcing & signals (the targeting brain)
+
+Phase 2 decides *who* gets enrolled, into *what*, and *when* — upstream of the
+engine. Full architecture: [docs/PHASE2.md](docs/PHASE2.md).
+
+```bash
+# Define who you sell to and which sequence qualified leads enter
+dispatch icp create --name robotics-vps --sequence outreach-v1 \
+  --industries "Robotics" --employee-bands "51-200" \
+  --target-titles "VP Sales,Head Revenue" --negative-titles "intern,assistant"
+
+# Signals drive everything. Register a poller (funding-news RSS) or seed by hand:
+dispatch source add --name funding-news --type funding_rss \
+  --feed-url https://example.com/funding.rss --poll-interval-minutes 60
+dispatch signal seed-test --domain acme.io --type funding
+
+# The worker chains: signal -> account -> verified contact (title match,
+# negative-title veto, email verification HARD gate) -> research dossier ->
+# fit x signal x freshness score -> the gate.
+dispatch run-worker
+
+# DRY-RUN by default: qualified leads wait for a human.
+dispatch review list
+dispatch review approve --id <review-item-id>
+
+# Checkpoint 2C: flip autopilot per ICP (capped per day) — and the kill switch.
+dispatch icp set-auto --name robotics-vps --on
+dispatch autopilot off          # instantly forces every ICP back to dry-run
+```
+
+Guard rails: unverified emails never enroll (fail closed — risky/unknown too);
+signals decay exponentially per type and hard-zero after 3 half-lives, so a
+90-day-old funding round enrolls no one; auto-enroll re-checks verification,
+suppression, and the per-ICP daily cap at decision time; a positive reply
+queues a meeting proposal (booking provider is currently a stub).
+
 ## How it works (2 minutes)
 
 **Everything is rows in Postgres.** Enrolling creates a lead, an enrollment in
